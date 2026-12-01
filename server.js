@@ -185,6 +185,76 @@ function setupBotActivity(bot, config, index, username) {
   botTimers.set(index, timers);
 }
 
+function setupAutoAuth(bot, config, username) {
+  const enableAutoAuth = config.enableAutoAuth !== false && config.enableAutoAuth !== "false";
+  if (!enableAutoAuth) return;
+
+  const password = (config.authPassword || "BotSifre123!").trim() || "BotSifre123!";
+  let isAuthenticated = false;
+  let lastRegisterAt = 0;
+  let lastLoginAt = 0;
+
+  bot.on("messagestr", (message) => {
+    if (!isRunning || queueAbort || isAuthenticated || !message) return;
+    const lower = message.toLowerCase();
+
+    if (
+      lower.includes("successfully registered") ||
+      lower.includes("successfully logged") ||
+      lower.includes("logged in!") ||
+      lower.includes("başarıyla kayıt") ||
+      lower.includes("başarıyla giriş") ||
+      lower.includes("giriş başarılı") ||
+      lower.includes("kayıt başarılı") ||
+      lower.includes("giriş yaptın") ||
+      lower.includes("kayıt oldun")
+    ) {
+      isAuthenticated = true;
+      io.emit("log", `[${username}] otomatik kimlik doğrulama tamamlandı.`);
+      return;
+    }
+
+    const now = Date.now();
+
+    if (
+      (lower.includes("/register") || lower.includes("/reg ") || lower.includes("/kayit") || lower.includes("/kayıt")) &&
+      now - lastRegisterAt > 3500
+    ) {
+      lastRegisterAt = now;
+      const cmd = lower.includes("/kayit") ? "/kayit" : lower.includes("/kayıt") ? "/kayıt" : "/register";
+      const singleArgOnly =
+        /\/(?:register|reg|kayit|kayıt)\s+[<\[][^\]>]+[\]>]\s*(?:$|[.,!])/i.test(message) &&
+        !/\/(?:register|reg|kayit|kayıt)\s+[<\[][^\]>]+[\]>]\s+[<\[][^\]>]+[\]>]/i.test(message);
+      const fullCmd = singleArgOnly ? `${cmd} ${password}` : `${cmd} ${password} ${password}`;
+
+      setTimeout(() => {
+        if (!isRunning || queueAbort || isAuthenticated) return;
+        try {
+          bot.chat(fullCmd);
+          io.emit("log", `[${username}] otomatik kayıt komutu gönderdi (${cmd} ...).`);
+        } catch (_) {}
+      }, 600);
+      return;
+    }
+
+    if (
+      (lower.includes("/login") || /\s\/l\s/.test(lower) || lower.includes("/giris") || lower.includes("/giriş")) &&
+      now - lastLoginAt > 3500
+    ) {
+      lastLoginAt = now;
+      const cmd = lower.includes("/giris") ? "/giris" : lower.includes("/giriş") ? "/giriş" : "/login";
+
+      setTimeout(() => {
+        if (!isRunning || queueAbort || isAuthenticated) return;
+        try {
+          bot.chat(`${cmd} ${password}`);
+          io.emit("log", `[${username}] otomatik giriş komutu gönderdi (${cmd} ...).`);
+        } catch (_) {}
+      }, 600);
+    }
+  });
+}
+
 function createProxyConnect(proxyStr, targetHost, targetPort) {
   if (!proxyStr || !proxyStr.trim()) return undefined;
 
@@ -321,6 +391,7 @@ function spawnSingleBot(config, index, proxyStr) {
     try {
       bot = mineflayer.createBot(botOptions);
       pendingBots.add(bot);
+      setupAutoAuth(bot, config, username);
     } catch (err) {
       io.emit("log", `[${username}] Başlatma hatası: ${err.message}`);
       return resolve(false);

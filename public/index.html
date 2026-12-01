@@ -244,6 +244,15 @@ Yukarıdaki 'Tek Tıkla Ücretsiz Proxy Çek' butonuna basarak otomatik doldurab
       <label for="moveIntervalMs">Hareket Aralığı (ms)</label>
       <input id="moveIntervalMs" type="number" value="2000" min="500" />
     </div>
+    <div class="field">
+      <label for="authPassword">Auto Register / Login Şifresi</label>
+      <input id="authPassword" value="BotSifre123!" placeholder="BotSifre123!" />
+    </div>
+
+    <div class="checkbox-field">
+      <input type="checkbox" id="enableAutoAuth" checked />
+      <label for="enableAutoAuth">Otomatik Register / Login (AuthMe, nLogin, /kayit vb. sunucularda otomatik kayıt ve giriş yap)</label>
+    </div>
 
     <div class="checkbox-field">
       <input type="checkbox" id="enableChat" />
@@ -355,6 +364,8 @@ Yukarıdaki 'Tek Tıkla Ücretsiz Proxy Çek' butonuna basarak otomatik doldurab
         moveIntervalMs: document.getElementById("moveIntervalMs").value,
         enableChat: document.getElementById("enableChat").checked,
         enableMove: document.getElementById("enableMove").checked,
+        enableAutoAuth: document.getElementById("enableAutoAuth").checked,
+        authPassword: document.getElementById("authPassword").value,
       });
     }
 
