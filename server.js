@@ -61,44 +61,57 @@ async function testSocksProxy(proxyStr, type, destHost, destPort) {
   }
 }
 
-// API to fetch and live-test free public SOCKS5/SOCKS4 proxies
+// API to fetch and live-test free public SOCKS5/SOCKS4 proxies from multiple sources
 app.get("/api/fetch-proxies", async (req, res) => {
   try {
     const destHost = (req.query.host || "").trim() || "1.1.1.1";
     const destPort = Number(req.query.port) || (req.query.host ? 25565 : 80);
 
-    const [s5Raw, s4Raw] = await Promise.all([
-      fetchUrlText("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=3500&country=all"),
-      fetchUrlText("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks4&timeout=3500&country=all"),
+    const [ps5, ps4, mono5, speed5, hook5] = await Promise.all([
+      fetchUrlText("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=3000&country=all"),
+      fetchUrlText("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks4&timeout=3000&country=all"),
+      fetchUrlText("https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt"),
+      fetchUrlText("https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt"),
+      fetchUrlText("https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt"),
     ]);
 
     const parseList = (raw) =>
       raw
         .split(/\r?\n/)
         .map((s) => s.trim())
-        .filter((s) => s && s.includes(":") && !s.includes(" ") && !s.startsWith("#"))
-        .slice(0, 150);
+        .filter((s) => s && /^\d+\.\d+\.\d+\.\d+:\d+$/.test(s));
 
-    const s5List = parseList(s5Raw);
-    const s4List = parseList(s4Raw);
-
-    let tested = await Promise.all([
-      ...s5List.map((p) => testSocksProxy(p, 5, destHost, destPort)),
-      ...s4List.map((p) => testSocksProxy(p, 4, destHost, destPort)),
+    const s5Set = new Set([
+      ...parseList(ps5),
+      ...parseList(mono5),
+      ...parseList(speed5).slice(0, 120),
+      ...parseList(hook5).slice(0, 120),
     ]);
+    const s4Set = new Set(parseList(ps4).slice(0, 100));
 
-    let working = tested
-      .filter(Boolean)
-      .sort((a, b) => a.ms - b.ms)
-      .map((item) => item.proxy);
+    const candidates = [
+      ...Array.from(s5Set).slice(0, 260).map((p) => ({ p, type: 5 })),
+      ...Array.from(s4Set).slice(0, 80).map((p) => ({ p, type: 4 })),
+    ];
+
+    const workingItems = [];
+    const batchSize = 85;
+    for (let i = 0; i < candidates.length && workingItems.length < 70; i += batchSize) {
+      const batch = candidates.slice(i, i + batchSize);
+      const results = await Promise.all(batch.map((c) => testSocksProxy(c.p, c.type, destHost, destPort)));
+      for (const r of results) {
+        if (r) workingItems.push(r);
+      }
+    }
+
+    let working = workingItems.sort((a, b) => a.ms - b.ms).map((item) => item.proxy);
 
     // Fallback to 1.1.1.1:80 if target server was unreachable/offline during test
     if (working.length === 0 && destHost !== "1.1.1.1") {
-      tested = await Promise.all([
-        ...s5List.slice(0, 80).map((p) => testSocksProxy(p, 5, "1.1.1.1", 80)),
-        ...s4List.slice(0, 80).map((p) => testSocksProxy(p, 4, "1.1.1.1", 80)),
-      ]);
-      working = tested
+      const fallbackRes = await Promise.all(
+        candidates.slice(0, 120).map((c) => testSocksProxy(c.p, c.type, "1.1.1.1", 80))
+      );
+      working = fallbackRes
         .filter(Boolean)
         .sort((a, b) => a.ms - b.ms)
         .map((item) => item.proxy);
@@ -586,7 +599,11 @@ async function startBotQueue(config) {
 
     while (!joined && isRunning && !queueAbort && attempts < maxAttempts) {
       attempts++;
-      const currentProxy = getNextProxy();
+      // After 3 failed attempts on untested proxies, prefer a proven working proxy if available
+      const currentProxy =
+        attempts > 3 && goodProxies.length > 0
+          ? goodProxies[attempts % goodProxies.length]
+          : getNextProxy();
 
       const attemptInfo = attempts > 1 ? ` (Deneme ${attempts})` : "";
       const proxyLabel = currentProxy ? ` (Proxy: ${currentProxy})` : "";
@@ -612,16 +629,25 @@ async function startBotQueue(config) {
   }
 
   if (hasProxies) {
-    // Parallel staggered launch: bots join simultaneously via different proxy IPs ("tık tık")
-    const tasks = [];
-    for (let i = 0; i < count; i++) {
-      if (!isRunning || queueAbort) break;
-      tasks.push(connectBotWithRetries(i));
-      if (i < count - 1) {
-        await new Promise((r) => setTimeout(r, baseInterval));
+    // Worker pool of max 6 concurrent connecting bots so Render CPU/network doesn't choke
+    const concurrency = Math.min(6, count);
+    let nextBotIndex = 0;
+
+    async function worker(workerId) {
+      if (workerId > 0) {
+        await new Promise((r) => setTimeout(r, workerId * Math.min(baseInterval, 300)));
+      }
+      while (isRunning && !queueAbort) {
+        const idx = nextBotIndex++;
+        if (idx >= count) break;
+        await connectBotWithRetries(idx);
+        if (isRunning && !queueAbort) {
+          await new Promise((r) => setTimeout(r, baseInterval));
+        }
       }
     }
-    await Promise.all(tasks);
+
+    await Promise.all(Array.from({ length: concurrency }, (_, w) => worker(w)));
   } else {
     // Sequential launch for direct single-IP connection
     for (let i = 0; i < count; i++) {
