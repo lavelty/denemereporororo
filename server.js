@@ -240,6 +240,7 @@ function createProxyConnect(proxyStr, targetHost, targetPort) {
           return;
         }
         client.setSocket(info.socket);
+        process.nextTick(() => client.emit("connect"));
       });
     } else {
       // HTTP CONNECT
@@ -259,6 +260,7 @@ function createProxyConnect(proxyStr, targetHost, targetPort) {
       req.on("connect", (res, socket) => {
         if (res.statusCode === 200) {
           client.setSocket(socket);
+          process.nextTick(() => client.emit("connect"));
         } else {
           client.emit("error", new Error(`HTTP Proxy (${proxyHost}:${proxyPort}) durum kodu: ${res.statusCode}`));
           socket.destroy();
