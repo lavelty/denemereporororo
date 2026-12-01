@@ -29,24 +29,70 @@ let activeBots = new Map(); // index -> bot
 let pendingBots = new Set(); // set of connecting bots
 let botTimers = new Map(); // index -> { chatTimer, moveTimer, stopMoveTimeout, reconnectTimeout }
 
-// API to fetch free public SOCKS5 proxies
-app.get("/api/fetch-proxies", (req, res) => {
-  const url = "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=5000&country=all";
-  https
-    .get(url, (proxyRes) => {
-      let data = "";
-      proxyRes.on("data", (chunk) => (data += chunk));
-      proxyRes.on("end", () => {
-        const list = data
-          .split(/\r?\n/)
-          .map((s) => s.trim())
-          .filter((s) => s && s.includes(":") && !s.includes(" ") && !s.startsWith("#"));
-        res.json({ success: true, count: list.length, proxies: list.slice(0, 150) });
-      });
-    })
-    .on("error", (err) => {
-      res.status(500).json({ success: false, error: err.message });
+function fetchUrlText(url) {
+  return new Promise((resolve) => {
+    https
+      .get(url, { timeout: 5000 }, (res) => {
+        let data = "";
+        res.on("data", (chunk) => (data += chunk));
+        res.on("end", () => resolve(data));
+      })
+      .on("error", () => resolve(""));
+  });
+}
+
+async function testSocksProxy(proxyStr, type) {
+  const [host, portStr] = proxyStr.split(":");
+  const port = Number(portStr);
+  if (!host || !port) return null;
+  const start = Date.now();
+  try {
+    const info = await SocksClient.createConnection({
+      proxy: { host, port, type },
+      command: "connect",
+      destination: { host: "1.1.1.1", port: 80 },
+      timeout: 2500,
     });
+    info.socket.destroy();
+    const prefix = type === 5 ? "socks5://" : "socks4://";
+    return { proxy: prefix + proxyStr, ms: Date.now() - start };
+  } catch {
+    return null;
+  }
+}
+
+// API to fetch and live-test free public SOCKS5/SOCKS4 proxies
+app.get("/api/fetch-proxies", async (req, res) => {
+  try {
+    const [s5Raw, s4Raw] = await Promise.all([
+      fetchUrlText("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=3000&country=all"),
+      fetchUrlText("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks4&timeout=3000&country=all"),
+    ]);
+
+    const parseList = (raw) =>
+      raw
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s && s.includes(":") && !s.includes(" ") && !s.startsWith("#"))
+        .slice(0, 120);
+
+    const s5List = parseList(s5Raw);
+    const s4List = parseList(s4Raw);
+
+    const tested = await Promise.all([
+      ...s5List.map((p) => testSocksProxy(p, 5)),
+      ...s4List.map((p) => testSocksProxy(p, 4)),
+    ]);
+
+    const working = tested
+      .filter(Boolean)
+      .sort((a, b) => a.ms - b.ms)
+      .map((item) => item.proxy);
+
+    res.json({ success: true, count: working.length, proxies: working });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 function clearTimersForIndex(index) {
@@ -185,7 +231,7 @@ function createProxyConnect(proxyStr, targetHost, targetPort) {
           host: targetHost,
           port: targetPort,
         },
-        timeout: 4500,
+        timeout: 3000,
       };
 
       SocksClient.createConnection(socksOptions, (err, info) => {
@@ -207,7 +253,7 @@ function createProxyConnect(proxyStr, targetHost, targetPort) {
               "Proxy-Authorization": "Basic " + Buffer.from(`${auth.userId}:${auth.password}`).toString("base64"),
             }
           : {},
-        timeout: 4500,
+        timeout: 3000,
       });
 
       req.on("connect", (res, socket) => {
@@ -415,7 +461,7 @@ async function startBotQueue(config) {
     const username = `${prefix}_${i + 1}`;
     let joined = false;
     let attempts = 0;
-    const maxAttempts = hasProxies ? 12 : 5;
+    const maxAttempts = hasProxies ? 25 : 5;
 
     while (!joined && isRunning && !queueAbort && attempts < maxAttempts) {
       attempts++;
