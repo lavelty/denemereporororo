@@ -302,7 +302,9 @@ Yukarıdaki 'Tek Tıkla Ücretsiz Proxy Çek' butonuna basarak otomatik doldurab
       btn.disabled = true;
       btn.textContent = "⏳ Proxyler alınıyor...";
       try {
-        const res = await fetch("/api/fetch-proxies");
+        const host = encodeURIComponent(document.getElementById("host").value.trim());
+        const port = encodeURIComponent(document.getElementById("port").value.trim());
+        const res = await fetch(`/api/fetch-proxies?host=${host}&port=${port}`);
         const data = await res.json();
         if (data.success && data.proxies && data.proxies.length > 0) {
           proxiesInput.value = data.proxies.join("\n");

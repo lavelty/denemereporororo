@@ -41,7 +41,7 @@ function fetchUrlText(url) {
   });
 }
 
-async function testSocksProxy(proxyStr, type) {
+async function testSocksProxy(proxyStr, type, destHost, destPort) {
   const [host, portStr] = proxyStr.split(":");
   const port = Number(portStr);
   if (!host || !port) return null;
@@ -50,8 +50,8 @@ async function testSocksProxy(proxyStr, type) {
     const info = await SocksClient.createConnection({
       proxy: { host, port, type },
       command: "connect",
-      destination: { host: "1.1.1.1", port: 80 },
-      timeout: 2500,
+      destination: { host: destHost, port: destPort },
+      timeout: 3500,
     });
     info.socket.destroy();
     const prefix = type === 5 ? "socks5://" : "socks4://";
@@ -64,9 +64,12 @@ async function testSocksProxy(proxyStr, type) {
 // API to fetch and live-test free public SOCKS5/SOCKS4 proxies
 app.get("/api/fetch-proxies", async (req, res) => {
   try {
+    const destHost = (req.query.host || "").trim() || "1.1.1.1";
+    const destPort = Number(req.query.port) || (req.query.host ? 25565 : 80);
+
     const [s5Raw, s4Raw] = await Promise.all([
-      fetchUrlText("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=3000&country=all"),
-      fetchUrlText("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks4&timeout=3000&country=all"),
+      fetchUrlText("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=3500&country=all"),
+      fetchUrlText("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks4&timeout=3500&country=all"),
     ]);
 
     const parseList = (raw) =>
@@ -74,20 +77,32 @@ app.get("/api/fetch-proxies", async (req, res) => {
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter((s) => s && s.includes(":") && !s.includes(" ") && !s.startsWith("#"))
-        .slice(0, 120);
+        .slice(0, 150);
 
     const s5List = parseList(s5Raw);
     const s4List = parseList(s4Raw);
 
-    const tested = await Promise.all([
-      ...s5List.map((p) => testSocksProxy(p, 5)),
-      ...s4List.map((p) => testSocksProxy(p, 4)),
+    let tested = await Promise.all([
+      ...s5List.map((p) => testSocksProxy(p, 5, destHost, destPort)),
+      ...s4List.map((p) => testSocksProxy(p, 4, destHost, destPort)),
     ]);
 
-    const working = tested
+    let working = tested
       .filter(Boolean)
       .sort((a, b) => a.ms - b.ms)
       .map((item) => item.proxy);
+
+    // Fallback to 1.1.1.1:80 if target server was unreachable/offline during test
+    if (working.length === 0 && destHost !== "1.1.1.1") {
+      tested = await Promise.all([
+        ...s5List.slice(0, 80).map((p) => testSocksProxy(p, 5, "1.1.1.1", 80)),
+        ...s4List.slice(0, 80).map((p) => testSocksProxy(p, 4, "1.1.1.1", 80)),
+      ]);
+      working = tested
+        .filter(Boolean)
+        .sort((a, b) => a.ms - b.ms)
+        .map((item) => item.proxy);
+    }
 
     res.json({ success: true, count: working.length, proxies: working });
   } catch (err) {
@@ -150,7 +165,7 @@ function setupBotActivity(bot, config, index, username) {
   const enableChat = config.enableChat === true || config.enableChat === "true";
   if (enableChat && config.message && config.message.trim()) {
     const chatInterval = Math.max(Number(config.chatIntervalMs) || 5000, 1000);
-    timers.chatTimer = setInterval(() => {
+    const sendChatMsg = () => {
       if (!isRunning || queueAbort || !bot.player) return;
       try {
         bot.chat(config.message.trim());
@@ -158,7 +173,9 @@ function setupBotActivity(bot, config, index, username) {
       } catch (err) {
         io.emit("log", `[${username}] mesaj hatası: ${err.message}`);
       }
-    }, chatInterval);
+    };
+    timers.stopMoveTimeout = setTimeout(sendChatMsg, 2000);
+    timers.chatTimer = setInterval(sendChatMsg, chatInterval);
   }
 
   // Micro-movement / look to prevent AFK kick
@@ -185,18 +202,25 @@ function setupBotActivity(bot, config, index, username) {
   botTimers.set(index, timers);
 }
 
-function setupAutoAuth(bot, config, username) {
+function setupAutoAuth(bot, config, index, username) {
   const enableAutoAuth = config.enableAutoAuth !== false && config.enableAutoAuth !== "false";
-  if (!enableAutoAuth) return;
-
   const password = (config.authPassword || "BotSifre123!").trim() || "BotSifre123!";
   let isAuthenticated = false;
   let lastRegisterAt = 0;
   let lastLoginAt = 0;
 
-  bot.on("messagestr", (message) => {
-    if (!isRunning || queueAbort || isAuthenticated || !message) return;
-    const lower = message.toLowerCase();
+  const handleServerText = (message, source) => {
+    if (!isRunning || queueAbort || !message) return;
+    const clean = String(message).trim();
+    if (!clean) return;
+
+    // Log server messages for the first bot so the user can see auth prompts / errors
+    if (index === 0) {
+      io.emit("log", `[${username} ${source}] ${clean.slice(0, 180)}`);
+    }
+
+    if (!enableAutoAuth || isAuthenticated) return;
+    const lower = clean.toLowerCase();
 
     if (
       lower.includes("successfully registered") ||
@@ -223,8 +247,8 @@ function setupAutoAuth(bot, config, username) {
       lastRegisterAt = now;
       const cmd = lower.includes("/kayit") ? "/kayit" : lower.includes("/kayıt") ? "/kayıt" : "/register";
       const singleArgOnly =
-        /\/(?:register|reg|kayit|kayıt)\s+[<\[][^\]>]+[\]>]\s*(?:$|[.,!])/i.test(message) &&
-        !/\/(?:register|reg|kayit|kayıt)\s+[<\[][^\]>]+[\]>]\s+[<\[][^\]>]+[\]>]/i.test(message);
+        /\/(?:register|reg|kayit|kayıt)\s+[<\[][^\]>]+[\]>]\s*(?:$|[.,!])/i.test(clean) &&
+        !/\/(?:register|reg|kayit|kayıt)\s+[<\[][^\]>]+[\]>]\s+[<\[][^\]>]+[\]>]/i.test(clean);
       const fullCmd = singleArgOnly ? `${cmd} ${password}` : `${cmd} ${password} ${password}`;
 
       setTimeout(() => {
@@ -252,7 +276,10 @@ function setupAutoAuth(bot, config, username) {
         } catch (_) {}
       }, 600);
     }
-  });
+  };
+
+  bot.on("messagestr", (msg) => handleServerText(msg, "Sunucu"));
+  bot.on("title", (text) => handleServerText(text, "Başlık"));
 }
 
 function createProxyConnect(proxyStr, targetHost, targetPort) {
@@ -301,7 +328,7 @@ function createProxyConnect(proxyStr, targetHost, targetPort) {
           host: targetHost,
           port: targetPort,
         },
-        timeout: 3000,
+        timeout: 6000,
       };
 
       SocksClient.createConnection(socksOptions, (err, info) => {
@@ -324,7 +351,7 @@ function createProxyConnect(proxyStr, targetHost, targetPort) {
               "Proxy-Authorization": "Basic " + Buffer.from(`${auth.userId}:${auth.password}`).toString("base64"),
             }
           : {},
-        timeout: 3000,
+        timeout: 6000,
       });
 
       req.on("connect", (res, socket) => {
@@ -391,7 +418,7 @@ function spawnSingleBot(config, index, proxyStr) {
     try {
       bot = mineflayer.createBot(botOptions);
       pendingBots.add(bot);
-      setupAutoAuth(bot, config, username);
+      setupAutoAuth(bot, config, index, username);
     } catch (err) {
       io.emit("log", `[${username}] Başlatma hatası: ${err.message}`);
       return resolve(false);
@@ -461,7 +488,7 @@ function spawnSingleBot(config, index, proxyStr) {
       }
     });
 
-    // Safety timeout (9 seconds)
+    // Safety timeout (14 seconds)
     setTimeout(() => {
       if (!isSpawned && !resolved) {
         try {
@@ -472,7 +499,7 @@ function spawnSingleBot(config, index, proxyStr) {
         activeBots.delete(index);
         finish(false);
       }
-    }, 9000);
+    }, 14000);
   });
 }
 
@@ -526,8 +553,24 @@ async function startBotQueue(config) {
   io.emit("log", `${count} bot ${baseInterval}ms aralıklarla başlatılıyor${proxyNotice} -> ${config.host.trim()}:${Number(config.port) || 25565}`);
 
   let proxyIndex = 0;
+  const badProxies = new Set();
+  const goodProxies = [];
+
   const getNextProxy = () => {
     if (!hasProxies) return null;
+    // Try untried or non-bad proxies first
+    for (let step = 0; step < proxies.length; step++) {
+      const candidate = proxies[(proxyIndex + step) % proxies.length];
+      if (!badProxies.has(candidate)) {
+        proxyIndex = (proxyIndex + step + 1) % proxies.length;
+        return candidate;
+      }
+    }
+    // If all proxies were marked bad, fall back to any proven good proxy or reset badProxies
+    if (goodProxies.length > 0) {
+      return goodProxies[Math.floor(Math.random() * goodProxies.length)];
+    }
+    badProxies.clear();
     const p = proxies[proxyIndex % proxies.length];
     proxyIndex++;
     return p;
@@ -551,8 +594,13 @@ async function startBotQueue(config) {
 
       joined = await spawnSingleBot(config, i, currentProxy);
 
-      if (!joined && isRunning && !queueAbort) {
+      if (joined) {
+        if (currentProxy && !goodProxies.includes(currentProxy)) {
+          goodProxies.push(currentProxy);
+        }
+      } else if (isRunning && !queueAbort) {
         if (hasProxies) {
+          if (currentProxy) badProxies.add(currentProxy);
           io.emit("log", `[${username}] Proxy yanıt vermedi, sonraki proxy deneniyor...`);
           await new Promise((r) => setTimeout(r, 150));
         } else {
