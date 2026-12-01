@@ -455,10 +455,15 @@ async function startBotQueue(config) {
   io.emit("log", `${count} bot ${baseInterval}ms aralıklarla başlatılıyor${proxyNotice} -> ${config.host.trim()}:${Number(config.port) || 25565}`);
 
   let proxyIndex = 0;
+  const getNextProxy = () => {
+    if (!hasProxies) return null;
+    const p = proxies[proxyIndex % proxies.length];
+    proxyIndex++;
+    return p;
+  };
 
-  for (let i = 0; i < count; i++) {
-    if (!isRunning || queueAbort) break;
-
+  async function connectBotWithRetries(i) {
+    if (!isRunning || queueAbort) return;
     const prefix = (config.prefix || "Bot").trim();
     const username = `${prefix}_${i + 1}`;
     let joined = false;
@@ -467,8 +472,7 @@ async function startBotQueue(config) {
 
     while (!joined && isRunning && !queueAbort && attempts < maxAttempts) {
       attempts++;
-      const currentProxy = hasProxies ? proxies[proxyIndex % proxies.length] : null;
-      if (hasProxies) proxyIndex++;
+      const currentProxy = getNextProxy();
 
       const attemptInfo = attempts > 1 ? ` (Deneme ${attempts})` : "";
       const proxyLabel = currentProxy ? ` (Proxy: ${currentProxy})` : "";
@@ -479,16 +483,34 @@ async function startBotQueue(config) {
       if (!joined && isRunning && !queueAbort) {
         if (hasProxies) {
           io.emit("log", `[${username}] Proxy yanıt vermedi, sonraki proxy deneniyor...`);
-          await new Promise((r) => setTimeout(r, 200));
+          await new Promise((r) => setTimeout(r, 150));
         } else {
           io.emit("log", `[${username}] IP giriş sınırı algılandı, 4.2 sn beklenip tekrar deneniyor...`);
           await new Promise((r) => setTimeout(r, 4200));
         }
       }
     }
+  }
 
-    if (joined && isRunning && !queueAbort && i < count - 1) {
-      await new Promise((r) => setTimeout(r, baseInterval));
+  if (hasProxies) {
+    // Parallel staggered launch: bots join simultaneously via different proxy IPs ("tık tık")
+    const tasks = [];
+    for (let i = 0; i < count; i++) {
+      if (!isRunning || queueAbort) break;
+      tasks.push(connectBotWithRetries(i));
+      if (i < count - 1) {
+        await new Promise((r) => setTimeout(r, baseInterval));
+      }
+    }
+    await Promise.all(tasks);
+  } else {
+    // Sequential launch for direct single-IP connection
+    for (let i = 0; i < count; i++) {
+      if (!isRunning || queueAbort) break;
+      await connectBotWithRetries(i);
+      if (isRunning && !queueAbort && i < count - 1) {
+        await new Promise((r) => setTimeout(r, baseInterval));
+      }
     }
   }
 
